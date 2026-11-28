@@ -90,6 +90,159 @@ test('requires manual pairing after a new bridge starts even with the same code'
   }
 })
 
+test('browser trust requires a click after import, protects the active tab, and can be revoked', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const token = 'browser-trust-fixture-code'
+  const relay = createBridgeRelay({ port: 0, token, extraOrigins: [new URL(baseURL!).origin] })
+  const { port } = await relay.start()
+  try {
+    await newProject(page)
+    await projectMenu(page, 'Connect AI agent…')
+    await page.getByTestId('coedit-port').fill(String(port))
+    await page.getByTestId('coedit-token').fill(token)
+    const trust = page.getByTestId('coedit-trust-browser')
+    await expect(trust).not.toBeChecked()
+    await trust.check()
+    await page.getByTestId('coedit-connect').click()
+    await expect(page.getByTestId('coedit-connected-summary')).toBeVisible()
+    const first = relay.getStatus()
+    const key = 'mindmap.coedit.browser-trust.v1'
+    const saved = await page.evaluate((key) => localStorage.getItem(key), key)
+    expect(saved).toBeTruthy()
+    expect(saved).not.toContain(token)
+
+    const other = await context.newPage()
+    await other.goto('/')
+    await projectMenu(other, 'Connect AI agent…')
+    await other.getByTestId('coedit-connect-trusted').click()
+    await expect(other.getByTestId('coedit-error')).toContainText('already paired')
+    expect(relay.getStatus()).toEqual(first)
+    await other.close()
+
+    await page
+      .getByTestId('coedit-dialog')
+      .getByRole('button', { name: 'Close', exact: true })
+      .click()
+    const chooser = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    await (await chooser).setFiles('fixtures/valid/project-launch.json')
+    await page.getByRole('button', { name: /^Open as a new project/ }).click()
+    await expect(mapNode(page, 'Product Launch')).toBeVisible()
+    await expect(page.getByTestId('coedit-badge')).toHaveCount(0)
+    await expect.poll(() => relay.getStatus()).toEqual({ connected: false })
+    await projectMenu(page, 'Connect AI agent…')
+    await expect(page.getByTestId('coedit-token')).toHaveValue('')
+    await expect(page.getByTestId('coedit-connect-trusted')).toBeVisible()
+    expect(relay.getStatus()).toEqual({ connected: false })
+    await page.getByTestId('coedit-connect-trusted').click()
+    await expect(page.getByTestId('coedit-active-readonly')).toBeChecked()
+    expect(relay.getStatus()).toMatchObject({ connected: true, mode: 'read-only' })
+    const mcp = createMcpHandler(relay)
+    const map = await mcpCall(mcp, 1, 'get_map')
+    const root = map.data.root as MapNode
+    expect(root.title).toBe('Product Launch')
+    const branch = root.children?.find((node) => node.title === 'Marketing')
+    expect(branch).toBeDefined()
+    const proposal = {
+      baseRev: map.data.rev,
+      summary: 'Review imported map change',
+      operations: [{ type: 'rename_node', id: branch!.id, title: 'Reviewed title' }],
+    }
+    expect((await mcpCall(mcp, 2, 'propose_edits', proposal)).raw.content[0]?.text).toContain(
+      'READ_ONLY',
+    )
+    await page.getByTestId('coedit-active-approve').check()
+    await expect.poll(() => relay.getStatus()).toMatchObject({ mode: 'approve-writes' })
+    if (!first.connected) throw new Error('Expected the first project to be paired')
+    const stale = await mcpCall(mcp, 4, 'propose_edits', { ...proposal, baseRev: first.rev })
+    expect(stale.raw.content[0]?.text).toContain('STALE_REVISION')
+    expect((await mcpCall(mcp, 3, 'propose_edits', proposal)).data.queued).toBe(true)
+    await expect(mapNode(page, 'Reviewed title')).toHaveCount(0)
+    await page.getByTestId('coedit-approve').click()
+    await expect(mapNode(page, 'Reviewed title')).toBeVisible()
+
+    await page.getByTestId('coedit-revoke-browser').click()
+    await expect(page.getByTestId('coedit-trust-status')).toContainText('revoked')
+    await expect.poll(() => relay.getStatus()).toEqual({ connected: false })
+    expect(await page.evaluate((key) => localStorage.getItem(key), key)).toBeNull()
+  } finally {
+    await relay.stop()
+  }
+})
+
+test('browser trust sends no project metadata to an unverified relay and expires on restart', async ({
+  page,
+  baseURL,
+}) => {
+  const token = 'browser-trust-restart-fixture'
+  const extraOrigins = [new URL(baseURL!).origin]
+  const relay = createBridgeRelay({ port: 0, token, extraOrigins })
+  const { port } = await relay.start()
+  const replacement = createBridgeRelay({ port, token, extraOrigins })
+  try {
+    await newProject(page)
+    await projectMenu(page, 'Connect AI agent…')
+    await page.getByTestId('coedit-port').fill(String(port))
+    await page.getByTestId('coedit-token').fill(token)
+    await page.getByTestId('coedit-connect').click()
+    await expect(page.getByTestId('coedit-connected-summary')).toBeVisible()
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindmap.coedit.browser-trust.v1')),
+    ).toBeNull()
+    await page.getByTestId('coedit-disconnect').click()
+    await expect.poll(() => relay.getStatus()).toEqual({ connected: false })
+    await page.getByTestId('coedit-trust-browser').check()
+    await page.getByTestId('coedit-token').fill(token)
+    await page.getByTestId('coedit-connect').click()
+    await expect(page.getByTestId('coedit-connected-summary')).toBeVisible()
+    await page.getByTestId('coedit-disconnect').click()
+    await expect.poll(() => relay.getStatus()).toEqual({ connected: false })
+    await relay.stop()
+    await replacement.start()
+    const endpoint = `ws://127.0.0.1:${port}/ws`
+    const frames: unknown[] = []
+    await page.routeWebSocket(endpoint, (socket) => {
+      socket.onMessage((data) => {
+        frames.push(JSON.parse(String(data)))
+        socket.send(
+          JSON.stringify({
+            type: 'browser_trust_proof',
+            serverNonce: '1'.repeat(64),
+            nextRev: 2,
+            proof: '0'.repeat(64),
+          }),
+        )
+      })
+    })
+    await page.getByTestId('coedit-connect-trusted').click()
+    await expect(page.getByTestId('coedit-error')).toContainText('could not verify browser trust')
+    expect(frames).toEqual([
+      { type: 'browser_trust_challenge', nonce: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    ])
+    // A new page has no mock route and uses the real, restarted relay.
+    const retry = await page.context().newPage()
+    await retry.goto('/')
+    await projectMenu(retry, 'Connect AI agent…')
+    await retry.getByTestId('coedit-connect-trusted').click()
+    await expect(retry.getByTestId('coedit-error')).toContainText('Pair with the token again')
+    expect(replacement.getStatus()).toEqual({ connected: false })
+    await retry.getByTestId('coedit-revoke-browser').click()
+    await expect(retry.getByTestId('coedit-trust-status')).toContainText(
+      'Could not confirm revocation',
+    )
+    await retry.getByRole('button', { name: 'Remove from this browser only' }).click()
+    await expect(retry.getByTestId('coedit-trust-status')).toContainText(
+      'Bridge revocation was not confirmed',
+    )
+  } finally {
+    await replacement.stop()
+    await relay.stop()
+  }
+})
+
 test('remembered pairing works after reload and can be forgotten', async ({ page }) => {
   const token = 'remember-test-code'
   const relay = createBridgeRelay({ port: 0, token })

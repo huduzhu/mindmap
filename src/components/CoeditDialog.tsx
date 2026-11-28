@@ -3,6 +3,7 @@ import {
   cancelBridgePairing,
   CoeditConnectionError,
   connectToBridge,
+  connectTrustedProject,
   disconnectAndForget,
   disconnectBridge,
   resumeRememberedBridge,
@@ -10,6 +11,12 @@ import {
   setBridgeMode,
 } from '../coedit/client'
 import { useCoeditBadge } from '../coedit/badgeStore'
+import {
+  browserTrust,
+  canTrustBrowser,
+  removeBrowserTrust,
+  revokeBrowserTrust,
+} from '../coedit/browserTrust'
 import {
   canRememberPairing,
   forgetRememberedPairing,
@@ -65,11 +72,16 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
   const activity = useCoedit((s) => s.activity)
 
   const savedPairing = currentId ? rememberedPairing(currentId) : null
+  const savedTrust = browserTrust()
   const [portText, setPortText] = useState(() =>
     String(getCoeditConnectionInfo()?.port ?? savedPairing?.port ?? 4317),
   )
   const [token, setToken] = useState('')
   const [remember, setRemember] = useState(false)
+  const [trustBrowser, setTrustBrowser] = useState(false)
+  const [trustStatus, setTrustStatus] = useState<
+    'revoked' | 'unconfirmed' | 'localOnly' | 'removeFailed' | null
+  >(null)
   const [, refreshRemembered] = useState(0)
   const [connectMode, setConnectMode] = useState<CoeditMode>('approve-writes')
   const [busy, setBusy] = useState(false)
@@ -87,18 +99,28 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => cancelBridgePairing, [])
   useDialogA11y(dialogRef, { isOpen: true, onClose, labelledBy: titleId })
 
-  const handleConnect = (resume = false) => {
+  const canEnrollTrust = !savedTrust || savedTrust.port === Number(portText.trim())
+
+  const handleConnect = (kind: 'code' | 'remembered' | 'trusted' = 'code') => {
     const port = Number(portText.trim())
+    const enrollTrust = kind === 'code' && trustBrowser && canEnrollTrust
     setBusy(true)
     setConnectError(null)
+    setTrustStatus(null)
     const connection =
-      resume && currentId
-        ? resumeRememberedBridge(currentId)
-        : connectToBridge({ port, token, mode: connectMode, remember })
+      kind === 'trusted' && currentId
+        ? connectTrustedProject(currentId)
+        : kind === 'remembered' && currentId
+          ? resumeRememberedBridge(currentId)
+          : connectToBridge({ port, token, mode: connectMode, remember, trustBrowser: enrollTrust })
     void connection
       .then(() => {
         setToken('')
-        if (!resume && remember && currentId && !rememberedPairing(currentId)) {
+        setTrustBrowser(false)
+        const newTrust = enrollTrust ? browserTrust() : null
+        if (enrollTrust && (!newTrust || newTrust.secret === savedTrust?.secret)) {
+          setConnectError(t('coedit.trustFailed'))
+        } else if (kind === 'code' && remember && currentId && !rememberedPairing(currentId)) {
           setConnectError(t('coedit.rememberFailed'))
         }
       })
@@ -112,6 +134,16 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
       .finally(() => {
         setBusy(false)
       })
+  }
+
+  const handleRevokeTrust = () => {
+    if (!savedTrust) return
+    setBusy(true)
+    setTrustStatus(null)
+    void revokeBrowserTrust(savedTrust)
+      .then(() => setTrustStatus(removeBrowserTrust(savedTrust) ? 'revoked' : 'removeFailed'))
+      .catch(() => setTrustStatus('unconfirmed'))
+      .finally(() => setBusy(false))
   }
 
   const pickResolution = (batchId: string, opIndex: number, resolution: CoeditResolution) => {
@@ -201,6 +233,48 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
       >
         <h2 id={titleId}>{t('coedit.title')}</h2>
 
+        {trustStatus ? (
+          <p role="status" data-testid="coedit-trust-status">
+            {t(`coedit.trustStatus.${trustStatus}`)}
+          </p>
+        ) : null}
+        {savedTrust ? (
+          <section className="coedit-section">
+            <p className="muted">{t('coedit.trustInfo', { port: savedTrust.port })}</p>
+            <div className="dialog-actions">
+              {!isConnected ? (
+                <button
+                  type="button"
+                  disabled={busy || !current}
+                  data-testid="coedit-connect-trusted"
+                  onClick={() => handleConnect('trusted')}
+                >
+                  {t('coedit.connectTrusted')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="coedit-revoke-browser"
+                onClick={handleRevokeTrust}
+              >
+                {t('coedit.revokeBrowser')}
+              </button>
+              {trustStatus === 'unconfirmed' ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    setTrustStatus(removeBrowserTrust(savedTrust) ? 'localOnly' : 'removeFailed')
+                  }
+                >
+                  {t('coedit.removeBrowserTrustLocally')}
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
         {!isConnected ? (
           <>
             <p>{t('coedit.intro')}</p>
@@ -210,7 +284,7 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
                   type="button"
                   disabled={busy}
                   data-testid="coedit-resume-remembered"
-                  onClick={() => handleConnect(true)}
+                  onClick={() => handleConnect('remembered')}
                 >
                   {t('coedit.resumeRemembered')}
                 </button>
@@ -242,6 +316,7 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
               <span>{t('coedit.token')}</span>
               <input
                 type="password"
+                autoComplete="off"
                 className="prompt-dialog-input"
                 value={token}
                 placeholder={t('coedit.tokenPlaceholder')}
@@ -258,6 +333,18 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
                   onChange={(event) => setRemember(event.target.checked)}
                 />
                 <span>{t('coedit.rememberPairing')}</span>
+              </label>
+            ) : null}
+            {canTrustBrowser() ? (
+              <label className="dialog-option">
+                <input
+                  type="checkbox"
+                  data-testid="coedit-trust-browser"
+                  disabled={!canEnrollTrust}
+                  checked={trustBrowser && canEnrollTrust}
+                  onChange={(event) => setTrustBrowser(event.target.checked)}
+                />
+                <span>{t(canEnrollTrust ? 'coedit.trustBrowser' : 'coedit.trustOtherBridge')}</span>
               </label>
             ) : null}
             <fieldset>
@@ -543,7 +630,11 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
                 onClick={() => (currentId ? disconnectAndForget(currentId) : disconnectBridge())}
                 data-testid="coedit-disconnect"
               >
-                {t(savedPairing ? 'coedit.disconnectAndForget' : 'coedit.disconnect')}
+                {t(
+                  savedPairing && !connInfo?.browserTrusted
+                    ? 'coedit.disconnectAndForget'
+                    : 'coedit.disconnect',
+                )}
               </button>
               <button type="button" onClick={onClose}>
                 {t('coedit.close')}

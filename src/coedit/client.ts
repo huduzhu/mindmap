@@ -3,6 +3,16 @@ import { useProjects } from '../store/projects'
 import { newId } from '../store/treeOps'
 import { DEFAULT_BADGE_STATE, useCoeditBadge } from './badgeStore'
 import {
+  browserTrust,
+  canTrustBrowser,
+  hex,
+  isHex256,
+  startBrowserTrustChallenge,
+  storeBrowserTrust,
+  verifyBrowserTrustRelay,
+  type BrowserTrust,
+} from './browserTrust'
+import {
   forgetRememberedPairing,
   rememberedPairing,
   storeRememberedPairing,
@@ -16,6 +26,7 @@ export type CoeditConnectErrorCode =
   | 'empty_token'
   | 'no_project'
   | 'invalid_token'
+  | 'browser_trust_invalid'
   | 'already_paired'
   | 'connection_failed'
 
@@ -35,6 +46,7 @@ export interface ConnectBridgeOptions {
   agentName?: string
   connectTimeoutMs?: number
   remember?: boolean
+  trustBrowser?: boolean
 }
 
 interface BridgeRpcMessage {
@@ -47,14 +59,13 @@ interface BridgeRpcMessage {
   serverNonce?: unknown
   proof?: unknown
   lastRev?: unknown
-}
-
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  nextRev?: unknown
+  browserTrustSecret?: unknown
 }
 
 let activeSocket: WebSocket | null = null
 let activePort: number | null = null
+let activeBrowserTrust = false
 let unsubscribeProjects: (() => void) | null = null
 let unsubscribeCoedit: (() => void) | null = null
 let connectionSeq = 0
@@ -132,6 +143,7 @@ function cleanupConnection(): void {
   }
   activeSocket = null
   activePort = null
+  activeBrowserTrust = false
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -238,10 +250,14 @@ export function validateProposalParams(params: Record<string, unknown>):
   }
 }
 
-export function getCoeditConnectionInfo(): { port: number; agentName: string | null } | null {
+export function getCoeditConnectionInfo(): {
+  port: number
+  agentName: string | null
+  browserTrusted: boolean
+} | null {
   const s = useCoedit.getState()
   if (!s.projectId || activePort === null) return null
-  return { port: activePort, agentName: s.agentName }
+  return { port: activePort, agentName: s.agentName, browserTrusted: activeBrowserTrust }
 }
 
 export function setBridgeMode(mode: CoeditMode): void {
@@ -260,8 +276,26 @@ export function cancelBridgePairing(): void {
 }
 
 export function disconnectAndForget(projectId: string): void {
-  forgetRememberedPairing(projectId)
+  if (!activeBrowserTrust) forgetRememberedPairing(projectId)
   disconnectBridge()
+}
+
+export function connectTrustedProject(projectId: string): Promise<void> {
+  const trust = browserTrust()
+  if (!trust)
+    return Promise.reject(new CoeditConnectionError('browser_trust_invalid', 'No browser trust.'))
+  if (useCoedit.getState().projectId || cancelPendingConnection) {
+    return Promise.reject(
+      new CoeditConnectionError('already_paired', 'A project is already paired or connecting.'),
+    )
+  }
+  return openBridge(
+    { port: trust.port, token: '', mode: 'read-only' },
+    projectId,
+    undefined,
+    false,
+    trust,
+  )
 }
 
 export function resumeRememberedBridge(projectId: string): Promise<void> {
@@ -313,6 +347,7 @@ function openBridge(
   resumeProjectId?: string,
   resumeSecret?: string,
   coldResume = false,
+  trust?: BrowserTrust,
 ): Promise<void> {
   const { port, token, mode, agentName = 'Hermes', connectTimeoutMs = 5_000 } = options
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -321,7 +356,7 @@ function openBridge(
     )
   }
   const trimmedToken = token.trim()
-  if (!trimmedToken && !resumeSecret) {
+  if (!trimmedToken && !resumeSecret && !trust) {
     return Promise.reject(
       new CoeditConnectionError('empty_token', 'Enter the pairing token from the bridge.'),
     )
@@ -331,18 +366,26 @@ function openBridge(
     return Promise.reject(new CoeditConnectionError('no_project', 'Open a project before pairing.'))
   }
 
-  if (!resumeProjectId || coldResume) {
+  if (!resumeProjectId || coldResume || trust) {
     disconnectBridge()
     revisionFloor = 1
   }
   const mySeq = ++connectionSeq
   const boundProjectId = currentId
+  const savedTrust = options.trustBrowser ? browserTrust() : null
+  const enrollBrowser =
+    options.trustBrowser === true &&
+    !resumeProjectId &&
+    canTrustBrowser() &&
+    (!savedTrust || savedTrust.port === port)
 
   return new Promise((resolve, reject) => {
     let settled = false
     let welcomed = false
     let resumeNonce: string | undefined
     let resumeVerified = false
+    let trustNonce: string | undefined
+    let trustVerified = false
     let coldRev: number | undefined
     let ws: WebSocket
     try {
@@ -388,6 +431,10 @@ function openBridge(
         ws.close()
         return
       }
+      if (trust) {
+        trustNonce = startBrowserTrustChallenge(ws)
+        return
+      }
       if (resumeProjectId) {
         resumeNonce = hex(crypto.getRandomValues(new Uint8Array(32)))
         ws.send(
@@ -403,6 +450,7 @@ function openBridge(
         JSON.stringify({
           type: 'hello',
           supportsResume: Boolean(crypto.subtle),
+          ...(enrollBrowser ? { trustBrowser: true } : {}),
           token: trimmedToken,
           projectId: boundProjectId,
           projectName: current.name,
@@ -416,13 +464,67 @@ function openBridge(
       if (mySeq !== connectionSeq || (settled && !welcomed)) return
       let msg: BridgeRpcMessage
       try {
-        msg = JSON.parse(String(event.data)) as BridgeRpcMessage
+        const value: unknown = JSON.parse(String(event.data))
+        if (!isPlainObject(value)) return
+        msg = value
       } catch {
         return
       }
 
       if (!welcomed) {
-        if (resumeProjectId && !resumeVerified) {
+        if (trust && !trustVerified) {
+          const nonce = trustNonce
+          if (!nonce) return
+          trustNonce = undefined
+          void (async () => {
+            const proof = await verifyBrowserTrustRelay(trust, nonce, msg)
+            if (mySeq !== connectionSeq || settled) return
+            const latest = useProjects.getState()
+            if (latest.currentId !== boundProjectId || !latest.current) {
+              finishReject('no_project', 'Project closed while connecting.')
+              ws.close()
+              return
+            }
+            const projectName = latest.current.name
+            if (boundProjectId.length > 128 || projectName.length > 512) {
+              abortPairing('Invalid project identity.')
+              return
+            }
+            const rev = proof.nextRev
+            const signed = await proof.sign(
+              'mindmap-browser-trust-project-v1',
+              boundProjectId,
+              projectName,
+              mode,
+              rev,
+            )
+            if (
+              mySeq !== connectionSeq ||
+              settled ||
+              ws.readyState !== WebSocket.OPEN ||
+              useProjects.getState().currentId !== boundProjectId
+            )
+              return
+            coldRev = rev
+            trustVerified = true
+            ws.send(
+              JSON.stringify({
+                type: 'browser_trust_hello',
+                projectId: boundProjectId,
+                projectName,
+                mode,
+                rev,
+                proof: signed,
+              }),
+            )
+          })().catch(() => {
+            if (mySeq !== connectionSeq || settled) return
+            finishReject('browser_trust_invalid', 'Could not verify the bridge.')
+            ws.close()
+          })
+          return
+        }
+        if (!trust && resumeProjectId && !resumeVerified) {
           const { serverNonce, proof, lastRev } = msg
           const nextRev =
             typeof lastRev === 'number' &&
@@ -532,7 +634,7 @@ function openBridge(
           return
         }
         const ready =
-          resumeProjectId && !coldResume
+          resumeProjectId && !coldResume && !trust
             ? useCoedit.getState().syncFromCurrentTree() !== null
             : useCoedit.getState().startSession(boundProjectId, agentName, mode, coldRev)
         if (!ready) {
@@ -547,11 +649,15 @@ function openBridge(
           if (options.remember && resumeSecret && msg.rememberedPairingVersion === 2) {
             storeRememberedPairing({ projectId: boundProjectId, port, secret: resumeSecret })
           }
+          if (enrollBrowser && isHex256(msg.browserTrustSecret)) {
+            storeBrowserTrust({ port, secret: msg.browserTrustSecret })
+          }
         }
         welcomed = true
         clearPendingConnection()
         stopRetry()
         activeSocket = ws
+        activeBrowserTrust = Boolean(trust)
         useCoeditBadge.setState({ reconnecting: false })
         activePort = port
         syncBadgeFromSession()
@@ -724,7 +830,9 @@ function openBridge(
         cleanupConnection()
         const code =
           event.code === 4001
-            ? 'invalid_token'
+            ? trust
+              ? 'browser_trust_invalid'
+              : 'invalid_token'
             : event.code === 4009
               ? 'already_paired'
               : 'connection_failed'

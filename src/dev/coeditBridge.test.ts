@@ -120,6 +120,207 @@ async function pairBrowser(
 }
 
 describe('co-edit local bridge relay and MCP server', () => {
+  it('issues separate opt-in browser trust and accepts a different project read-only', async () => {
+    const { relay, info } = await startTestRelay()
+    const url = `ws://${info.host}:${info.port}/ws`
+    const origin = 'http://localhost:5173'
+    const enrolled = await connectSocket(url, origin)
+    const welcome = nextMessage(enrolled)
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        projectId: 'first',
+        mode: 'approve-writes',
+        trustBrowser: true,
+        supportsResume: true,
+      }),
+    )
+    const { browserTrustSecret, resumeSecret } = await welcome
+    expect(browserTrustSecret).toMatch(/^[0-9a-f]{64}$/)
+    expect(browserTrustSecret).not.toBe(resumeSecret)
+    const closed = waitForClose(enrolled)
+    enrolled.close(1000, 'Leave project')
+    await closed
+    await vi.waitFor(() => expect(relay.getStatus()).toEqual({ connected: false }))
+
+    const wrongOrigin = await connectSocket(url, 'http://127.0.0.1:5173')
+    const wrongOriginClosed = waitForClose(wrongOrigin)
+    wrongOrigin.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await wrongOriginClosed).code).toBe(4001)
+
+    const rejectedClaim = async (
+      fields: { projectId: string; mode: string; proofName: string },
+      code: number,
+    ) => {
+      const ws = await connectSocket(url, origin)
+      const nonce = randomBytes(32).toString('hex')
+      const challenge = nextMessage(ws)
+      ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+      const { serverNonce, nextRev } = await challenge
+      const rejected = waitForClose(ws)
+      const proof = createHmac('sha256', String(browserTrustSecret))
+        .update(
+          JSON.stringify([
+            'mindmap-browser-trust-project-v1',
+            origin,
+            info.port,
+            nonce,
+            serverNonce,
+            fields.proofName,
+            'Imported',
+            fields.mode,
+            nextRev,
+          ]),
+        )
+        .digest('hex')
+      ws.send(
+        JSON.stringify({
+          type: 'browser_trust_hello',
+          projectId: fields.projectId,
+          projectName: 'Imported',
+          mode: fields.mode,
+          rev: nextRev,
+          proof,
+        }),
+      )
+      expect((await rejected).code).toBe(code)
+      expect(relay.getStatus()).toEqual({ connected: false })
+    }
+    await rejectedClaim({ projectId: 'second', mode: 'read-only', proofName: 'first' }, 4001)
+    await rejectedClaim({ projectId: 'second', mode: 'approve-writes', proofName: 'second' }, 4002)
+
+    const ws = await connectSocket(url, origin)
+    const nonce = randomBytes(32).toString('hex')
+    const answer = nextMessage(ws)
+    ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+    const { type, serverNonce, proof, nextRev } = await answer
+    expect(type).toBe('browser_trust_proof')
+    expect(nextRev).toBe(2)
+    const sign = (domain: string, ...fields: unknown[]) =>
+      createHmac('sha256', String(browserTrustSecret))
+        .update(JSON.stringify([domain, origin, info.port, nonce, serverNonce, ...fields]))
+        .digest('hex')
+    expect(proof).toBe(sign('mindmap-browser-trust-relay-v1', 2))
+    expect(relay.getStatus()).toEqual({ connected: false })
+    const secondWelcome = nextMessage(ws)
+    ws.send(
+      JSON.stringify({
+        type: 'browser_trust_hello',
+        projectId: 'second',
+        projectName: 'Imported',
+        mode: 'read-only',
+        rev: 2,
+        proof: sign('mindmap-browser-trust-project-v1', 'second', 'Imported', 'read-only', 2),
+      }),
+    )
+    expect(await secondWelcome).toEqual({ type: 'welcome', protocolVersion: 1 })
+    expect(relay.getStatus()).toMatchObject({ projectId: 'second', mode: 'read-only', rev: 2 })
+
+    const revoke = await connectSocket(url, origin)
+    const revokeNonce = randomBytes(32).toString('hex')
+    const revokeChallenge = nextMessage(revoke)
+    revoke.send(JSON.stringify({ type: 'browser_trust_challenge', nonce: revokeNonce }))
+    const revokeAnswer = await revokeChallenge
+    const revokeSign = (domain: string) =>
+      createHmac('sha256', String(browserTrustSecret))
+        .update(JSON.stringify([domain, origin, info.port, revokeNonce, revokeAnswer.serverNonce]))
+        .digest('hex')
+    const receipt = nextMessage(revoke)
+    revoke.send(
+      JSON.stringify({
+        type: 'browser_trust_revoke',
+        proof: revokeSign('mindmap-browser-trust-revoke-v1'),
+      }),
+    )
+    expect(await receipt).toEqual({
+      type: 'browser_trust_revoked',
+      proof: revokeSign('mindmap-browser-trust-revoked-v1'),
+    })
+    expect(relay.getStatus()).toEqual({ connected: false })
+    const after = await connectSocket(url, origin)
+    const denied = waitForClose(after)
+    after.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await denied).code).toBe(4001)
+
+    const remembered = await connectSocket(url, origin)
+    const rememberedProof = nextMessage(remembered)
+    remembered.send(
+      JSON.stringify({
+        type: 'resume_challenge',
+        version: 2,
+        nonce: randomBytes(32).toString('hex'),
+      }),
+    )
+    expect(await rememberedProof).toMatchObject({ type: 'resume_proof', lastRev: 1 })
+  })
+
+  it('keeps the remembered revision floor when the same project later uses browser trust', async () => {
+    const { relay, info } = await startTestRelay()
+    const origin = 'http://localhost:5173'
+    const url = `ws://${info.host}:${info.port}/ws`
+    const enrolled = await connectSocket(url, origin)
+    const welcome = nextMessage(enrolled)
+    const project = { projectId: 'first', projectName: 'First', mode: 'read-only' }
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        ...project,
+        rev: 1,
+        trustBrowser: true,
+        supportsResume: true,
+      }),
+    )
+    const { browserTrustSecret } = await welcome
+    const closed = waitForClose(enrolled)
+    enrolled.close()
+    await closed
+    await vi.waitFor(() => expect(relay.getStatus()).toEqual({ connected: false }))
+    const ws = await connectSocket(url, origin)
+    const nonce = randomBytes(32).toString('hex')
+    const challenge = nextMessage(ws)
+    ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+    const { serverNonce, nextRev } = await challenge
+    const connected = nextMessage(ws)
+    const proof = createHmac('sha256', String(browserTrustSecret))
+      .update(
+        JSON.stringify([
+          'mindmap-browser-trust-project-v1',
+          origin,
+          info.port,
+          nonce,
+          serverNonce,
+          project.projectId,
+          project.projectName,
+          project.mode,
+          nextRev,
+        ]),
+      )
+      .digest('hex')
+    ws.send(JSON.stringify({ type: 'browser_trust_hello', ...project, rev: nextRev, proof }))
+    await connected
+    ws.send(JSON.stringify({ type: 'state', rev: 5 }))
+    await vi.waitFor(() => expect(relay.getStatus()).toMatchObject({ rev: 5 }))
+    const disconnected = waitForClose(ws)
+    ws.send(JSON.stringify({ type: 'disconnect' }))
+    await disconnected
+    const remembered = await connectSocket(url, origin)
+    const rememberedProof = nextMessage(remembered)
+    remembered.send(
+      JSON.stringify({
+        type: 'resume_challenge',
+        version: 2,
+        nonce: randomBytes(32).toString('hex'),
+      }),
+    )
+    expect(await rememberedProof).toMatchObject({ type: 'resume_proof', lastRev: 5 })
+  })
+
   it('serves /health with CORS and Private Network headers for allowed origins and blocks disallowed origins', async () => {
     const { info } = await startTestRelay('secret-never-leaked')
     const baseUrl = `http://${info.host}:${info.port}`
