@@ -120,6 +120,30 @@ async function pairBrowser(
 }
 
 describe('co-edit local bridge relay and MCP server', () => {
+  it('does not activate browser trust if the enrollment is not saved', async () => {
+    const { relay, info } = await startTestRelay()
+    const url = `ws://${info.host}:${info.port}/ws`
+    const enrolled = await connectSocket(url)
+    const welcome = nextMessage(enrolled)
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        projectId: 'fixture',
+        mode: 'read-only',
+        trustBrowser: true,
+      }),
+    )
+    expect((await welcome).browserTrustSecret).toMatch(/^[0-9a-f]{64}$/)
+    const other = await connectSocket(url)
+    const closed = waitForClose(other)
+    other.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await closed).code).toBe(4001)
+    expect(relay.getStatus()).toMatchObject({ connected: true, projectId: 'fixture' })
+  })
+
   it('issues separate opt-in browser trust and accepts a different project read-only', async () => {
     const { relay, info } = await startTestRelay()
     const url = `ws://${info.host}:${info.port}/ws`
@@ -139,6 +163,9 @@ describe('co-edit local bridge relay and MCP server', () => {
     const { browserTrustSecret, resumeSecret } = await welcome
     expect(browserTrustSecret).toMatch(/^[0-9a-f]{64}$/)
     expect(browserTrustSecret).not.toBe(resumeSecret)
+    const confirmation = nextMessage(enrolled)
+    enrolled.send(JSON.stringify({ type: 'browser_trust_saved' }))
+    expect(await confirmation).toEqual({ type: 'browser_trust_confirmed' })
     const closed = waitForClose(enrolled)
     enrolled.close(1000, 'Leave project')
     await closed
@@ -277,6 +304,9 @@ describe('co-edit local bridge relay and MCP server', () => {
       }),
     )
     const { browserTrustSecret } = await welcome
+    const confirmation = nextMessage(enrolled)
+    enrolled.send(JSON.stringify({ type: 'browser_trust_saved' }))
+    expect(await confirmation).toEqual({ type: 'browser_trust_confirmed' })
     const closed = waitForClose(enrolled)
     enrolled.close()
     await closed

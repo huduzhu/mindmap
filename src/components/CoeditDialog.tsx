@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { DEFAULT_BRIDGE_PORT } from '../../bridge/defaults.mjs'
+import { lastBridgePort, saveBridgePort } from '../coedit/bridgePortPreference'
 import {
   cancelBridgePairing,
   CoeditConnectionError,
@@ -74,13 +76,18 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
   const savedPairing = currentId ? rememberedPairing(currentId) : null
   const savedTrust = browserTrust()
   const [portText, setPortText] = useState(() =>
-    String(getCoeditConnectionInfo()?.port ?? savedPairing?.port ?? 4317),
+    String(
+      getCoeditConnectionInfo()?.port ??
+        lastBridgePort() ??
+        savedPairing?.port ??
+        DEFAULT_BRIDGE_PORT,
+    ),
   )
   const [token, setToken] = useState('')
   const [remember, setRemember] = useState(false)
   const [trustBrowser, setTrustBrowser] = useState(false)
   const [trustStatus, setTrustStatus] = useState<
-    'revoked' | 'unconfirmed' | 'localOnly' | 'removeFailed' | null
+    'revoked' | 'unconfirmed' | 'enrollmentUnconfirmed' | 'localOnly' | 'removeFailed' | null
   >(null)
   const [, refreshRemembered] = useState(0)
   const [connectMode, setConnectMode] = useState<CoeditMode>('approve-writes')
@@ -99,32 +106,46 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => cancelBridgePairing, [])
   useDialogA11y(dialogRef, { isOpen: true, onClose, labelledBy: titleId })
 
-  const canEnrollTrust = !savedTrust || savedTrust.port === Number(portText.trim())
+  const canEnrollTrust = !savedTrust
 
   const handleConnect = (kind: 'code' | 'remembered' | 'trusted' = 'code') => {
+    if (kind === 'trusted' && (!currentId || !savedTrust)) return
     const port = Number(portText.trim())
     const enrollTrust = kind === 'code' && trustBrowser && canEnrollTrust
+    let trustConfirmed = false
     setBusy(true)
     setConnectError(null)
     setTrustStatus(null)
     const connection =
-      kind === 'trusted' && currentId
-        ? connectTrustedProject(currentId)
+      kind === 'trusted' && currentId && savedTrust
+        ? connectTrustedProject(currentId, savedTrust)
         : kind === 'remembered' && currentId
           ? resumeRememberedBridge(currentId)
-          : connectToBridge({ port, token, mode: connectMode, remember, trustBrowser: enrollTrust })
+          : connectToBridge({
+              port,
+              token,
+              mode: connectMode,
+              remember,
+              trustBrowser: enrollTrust,
+              onBrowserTrustConfirmed: () => {
+                trustConfirmed = true
+              },
+            })
     void connection
       .then(() => {
+        if (kind === 'code') saveBridgePort(port)
         setToken('')
         setTrustBrowser(false)
-        const newTrust = enrollTrust ? browserTrust() : null
-        if (enrollTrust && (!newTrust || newTrust.secret === savedTrust?.secret)) {
+        if (enrollTrust && !trustConfirmed) {
           setConnectError(t('coedit.trustFailed'))
         } else if (kind === 'code' && remember && currentId && !rememberedPairing(currentId)) {
           setConnectError(t('coedit.rememberFailed'))
         }
       })
       .catch((err: unknown) => {
+        if (enrollTrust && browserTrust()?.port === port) {
+          setTrustStatus('enrollmentUnconfirmed')
+        }
         if (err instanceof CoeditConnectionError) {
           setConnectError(t(`coedit.error.${err.code}` as const))
         } else {
@@ -206,7 +227,7 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
 
   const connInfo = getCoeditConnectionInfo()
   const isConnected = Boolean(projectId)
-  const snippetPort = /^\d+$/.test(portText.trim()) ? portText.trim() : '4317'
+  const snippetPort = /^\d+$/.test(portText.trim()) ? portText.trim() : String(DEFAULT_BRIDGE_PORT)
   const hermesConfigSnippet = [
     'mcp_servers:',
     '  mindmap:',
@@ -260,7 +281,7 @@ export function CoeditDialog({ onClose }: { onClose: () => void }) {
               >
                 {t('coedit.revokeBrowser')}
               </button>
-              {trustStatus === 'unconfirmed' ? (
+              {trustStatus === 'unconfirmed' || trustStatus === 'enrollmentUnconfirmed' ? (
                 <button
                   type="button"
                   disabled={busy}

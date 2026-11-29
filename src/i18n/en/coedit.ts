@@ -16,6 +16,8 @@ export const coeditMessages = {
   'coedit.removeBrowserTrustLocally': 'Remove from this browser only',
   'coedit.trustFailed':
     'Connected, but browser trust could not be saved. Check your browser storage and bridge version.',
+  'coedit.trustStatus.enrollmentUnconfirmed':
+    'The bridge did not confirm browser trust. Try connecting once. If that fails, revoke the saved trust, or restart the bridge and remove it before setting it up again.',
   'coedit.trustStatus.revoked': 'Browser trust revoked on the bridge.',
   'coedit.trustStatus.unconfirmed':
     'Could not confirm revocation. Retry with the bridge running or restart it to invalidate trust.',

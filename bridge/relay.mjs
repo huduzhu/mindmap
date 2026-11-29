@@ -1,3 +1,4 @@
+import { DEFAULT_BRIDGE_PORT } from './defaults.mjs'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { acceptWebSocket } from './ws.mjs'
@@ -72,7 +73,7 @@ function trustProof(challenge, domain, ...fields) {
  * Holds at most one paired Mind Map Studio tab session at a time.
  */
 export function createBridgeRelay(options = {}) {
-  const requestedPort = options.port ?? 4317
+  const requestedPort = options.port ?? DEFAULT_BRIDGE_PORT
   const token =
     typeof options.token === 'string' && options.token.length > 0
       ? options.token
@@ -193,6 +194,8 @@ export function createBridgeRelay(options = {}) {
 
     activeSockets.add(ws)
     let paired = false
+    let unconfirmedBrowserCredential = null
+    let confirmedBrowserCredential = null
     let resumeChallenge = null
     let browserChallenge = null
     const helloTimer = setTimeout(() => {
@@ -404,7 +407,7 @@ export function createBridgeRelay(options = {}) {
         let browserTrustSecret
         if (msg.type === 'hello' && msg.trustBrowser === true && isTrustOrigin(origin)) {
           browserTrustSecret = randomBytes(32).toString('hex')
-          browserCredentials.set(origin, { secret: browserTrustSecret })
+          unconfirmedBrowserCredential = { secret: browserTrustSecret }
         }
         ws.sendText(
           JSON.stringify({
@@ -420,6 +423,21 @@ export function createBridgeRelay(options = {}) {
       }
 
       if (!session || session.ws !== ws) return
+
+      if (msg.type === 'browser_trust_saved' && unconfirmedBrowserCredential) {
+        if (ws.sendText(JSON.stringify({ type: 'browser_trust_confirmed' }))) {
+          confirmedBrowserCredential = unconfirmedBrowserCredential
+          browserCredentials.set(origin, confirmedBrowserCredential)
+        }
+        unconfirmedBrowserCredential = null
+        return
+      }
+      if (msg.type === 'browser_trust_discard' && confirmedBrowserCredential) {
+        if (browserCredentials.get(origin) === confirmedBrowserCredential)
+          browserCredentials.delete(origin)
+        confirmedBrowserCredential = null
+        return
+      }
 
       if (msg.type === 'state') {
         if (isValidMode(msg.mode)) session.mode = msg.mode

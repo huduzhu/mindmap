@@ -47,6 +47,7 @@ export interface ConnectBridgeOptions {
   connectTimeoutMs?: number
   remember?: boolean
   trustBrowser?: boolean
+  onBrowserTrustConfirmed?: () => void
 }
 
 interface BridgeRpcMessage {
@@ -272,6 +273,7 @@ export function setBridgeMode(mode: CoeditMode): void {
 }
 
 export function cancelBridgePairing(): void {
+  cancelEnrollmentLock?.()
   if (!unsubscribeRetryProject) cancelPendingConnection?.()
 }
 
@@ -280,9 +282,9 @@ export function disconnectAndForget(projectId: string): void {
   disconnectBridge()
 }
 
-export function connectTrustedProject(projectId: string): Promise<void> {
-  const trust = browserTrust()
-  if (!trust)
+export function connectTrustedProject(projectId: string, trust: BrowserTrust): Promise<void> {
+  const currentTrust = browserTrust()
+  if (currentTrust?.port !== trust.port || currentTrust.secret !== trust.secret)
     return Promise.reject(new CoeditConnectionError('browser_trust_invalid', 'No browser trust.'))
   if (useCoedit.getState().projectId || cancelPendingConnection) {
     return Promise.reject(
@@ -338,8 +340,34 @@ function closeBridge(revoke: boolean): void {
   resetBadge()
 }
 
+let cancelEnrollmentLock: (() => void) | undefined
+
 export function connectToBridge(options: ConnectBridgeOptions): Promise<void> {
-  return openBridge(options)
+  if (!options.trustBrowser) return openBridge(options)
+  if (!navigator.locks) return openBridge({ ...options, trustBrowser: false })
+  const projectId = useProjects.getState().currentId
+  let cancelled = false
+  const cancel = () => {
+    cancelled = true
+  }
+  cancelEnrollmentLock?.()
+  cancelEnrollmentLock = cancel
+  return navigator.locks.request(
+    'mindmap.coedit.browserTrust.enrollment',
+    { ifAvailable: true },
+    (lock) => {
+      if (cancelEnrollmentLock === cancel) cancelEnrollmentLock = undefined
+      if (cancelled || useProjects.getState().currentId !== projectId) {
+        throw new CoeditConnectionError('no_project', 'Enrollment cancelled.')
+      }
+      if (!lock)
+        throw new CoeditConnectionError(
+          'connection_failed',
+          'Browser trust enrollment is already in progress.',
+        )
+      return openBridge(options)
+    },
+  )
 }
 
 function openBridge(
@@ -372,12 +400,8 @@ function openBridge(
   }
   const mySeq = ++connectionSeq
   const boundProjectId = currentId
-  const savedTrust = options.trustBrowser ? browserTrust() : null
   const enrollBrowser =
-    options.trustBrowser === true &&
-    !resumeProjectId &&
-    canTrustBrowser() &&
-    (!savedTrust || savedTrust.port === port)
+    options.trustBrowser === true && !resumeProjectId && canTrustBrowser() && !browserTrust()
 
   return new Promise((resolve, reject) => {
     let settled = false
@@ -386,6 +410,8 @@ function openBridge(
     let resumeVerified = false
     let trustNonce: string | undefined
     let trustVerified = false
+    let trustConfirmed = false
+    let awaitingTrust: { welcome: BridgeRpcMessage; secret: string } | undefined
     let coldRev: number | undefined
     let ws: WebSocket
     try {
@@ -619,6 +645,24 @@ function openBridge(
           })
           return
         }
+        if (awaitingTrust) {
+          if (msg.type !== 'browser_trust_confirmed') return
+          if (browserTrust()?.secret !== awaitingTrust.secret || browserTrust()?.port !== port) {
+            ws.send(JSON.stringify({ type: 'browser_trust_discard' }))
+            finishReject('browser_trust_invalid', 'The saved trust changed before confirmation.')
+            ws.close()
+            return
+          }
+          msg = awaitingTrust.welcome
+          awaitingTrust = undefined
+          trustConfirmed = true
+        } else if (msg.type === 'welcome' && enrollBrowser && isHex256(msg.browserTrustSecret)) {
+          if (storeBrowserTrust({ port, secret: msg.browserTrustSecret })) {
+            awaitingTrust = { welcome: msg, secret: msg.browserTrustSecret }
+            ws.send(JSON.stringify({ type: 'browser_trust_saved' }))
+            return
+          }
+        }
         if (msg.type !== 'welcome') return
         if (
           !resumeProjectId &&
@@ -648,9 +692,6 @@ function openBridge(
           forgetRememberedPairing(boundProjectId, port)
           if (options.remember && resumeSecret && msg.rememberedPairingVersion === 2) {
             storeRememberedPairing({ projectId: boundProjectId, port, secret: resumeSecret })
-          }
-          if (enrollBrowser && isHex256(msg.browserTrustSecret)) {
-            storeBrowserTrust({ port, secret: msg.browserTrustSecret })
           }
         }
         welcomed = true
@@ -711,6 +752,7 @@ function openBridge(
 
         pushStateIfChanged()
         settled = true
+        if (trustConfirmed) options.onBrowserTrustConfirmed?.()
         resolve()
         return
       }

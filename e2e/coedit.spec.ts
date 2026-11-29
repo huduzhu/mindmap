@@ -137,8 +137,27 @@ test('browser trust requires a click after import, protects the active tab, and 
     await expect(page.getByTestId('coedit-token')).toHaveValue('')
     await expect(page.getByTestId('coedit-connect-trusted')).toBeVisible()
     expect(relay.getStatus()).toEqual({ connected: false })
+    await page.getByTestId('coedit-connect-trusted').evaluate((button, key) => {
+      const stored = JSON.parse(localStorage.getItem(key)!)
+      localStorage.setItem(key, JSON.stringify({ ...stored, secret: '0'.repeat(64) }))
+      ;(button as unknown as { click(): void }).click()
+    }, key)
+    await expect(page.getByTestId('coedit-error')).toBeVisible()
+    expect(relay.getStatus()).toEqual({ connected: false })
+    await page.evaluate(
+      ({ key, saved }) => {
+        localStorage.setItem(key, saved!)
+        localStorage.setItem('mindmap.coedit.lastBridgePort.v1', '4317')
+      },
+      { key, saved },
+    )
+    await page.reload()
+    await projectMenu(page, 'Connect AI agent…')
     await page.getByTestId('coedit-connect-trusted').click()
     await expect(page.getByTestId('coedit-active-readonly')).toBeChecked()
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindmap.coedit.lastBridgePort.v1')),
+    ).toBe('4317')
     expect(relay.getStatus()).toMatchObject({ connected: true, mode: 'read-only' })
     const mcp = createMcpHandler(relay)
     const map = await mcpCall(mcp, 1, 'get_map')
@@ -239,6 +258,58 @@ test('browser trust sends no project metadata to an unverified relay and expires
     )
   } finally {
     await replacement.stop()
+    await relay.stop()
+  }
+})
+
+test('a new project uses the default and remembers a successful custom port', async ({ page }) => {
+  const token = 'port-preference-fixture'
+  const relay = createBridgeRelay({ port: 0, token })
+  const { port } = await relay.start()
+  try {
+    await newProject(page)
+    await projectMenu(page, 'Connect AI agent…')
+    await expect(page.getByTestId('coedit-port')).toHaveValue('4318')
+    await page.getByTestId('coedit-port').fill(String(port))
+    await page.getByTestId('coedit-token').fill(token)
+    await page.getByTestId('coedit-connect').click()
+    await expect(page.getByTestId('coedit-connected-summary')).toBeVisible()
+    await page.getByTestId('coedit-disconnect').click()
+    await page
+      .getByTestId('coedit-dialog')
+      .getByRole('button', { name: 'Close', exact: true })
+      .click()
+    await page.getByRole('button', { name: 'Home' }).click()
+    const choosing = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: 'Import or restore…' }).click()
+    await (
+      await choosing
+    ).setFiles({
+      name: 'Port test.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          kind: 'project',
+          schemaVersion: 1,
+          name: 'Imported project',
+          preset: 'default',
+          map: { id: 'fixture-map', title: 'Imported project', role: 'theme', children: [] },
+          brainstorm: {
+            id: 'fixture-brainstorm',
+            title: 'Imported project',
+            role: 'theme',
+            children: [],
+          },
+        }),
+      ),
+    })
+    await expect(mapNode(page, 'Imported project')).toBeVisible()
+    await page.reload()
+    await expect(mapNode(page, 'Imported project')).toBeVisible()
+    await projectMenu(page, 'Connect AI agent…')
+    await expect(page.getByTestId('coedit-port')).toHaveValue(String(port))
+    expect(relay.getStatus()).toEqual({ connected: false })
+  } finally {
     await relay.stop()
   }
 })
@@ -525,7 +596,7 @@ for (const dismiss of ['close button', 'leaving the project']) {
   test(`${dismiss} cancels a handshake that has not finished`, async ({ page }) => {
     const hello = Promise.withResolvers<void>()
     let closed = false
-    await page.routeWebSocket('ws://127.0.0.1:4317/ws', (socket) => {
+    await page.routeWebSocket('ws://127.0.0.1:4318/ws', (socket) => {
       socket.onMessage(() => hello.resolve())
       socket.onClose(() => {
         closed = true

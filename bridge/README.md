@@ -7,7 +7,7 @@ Local loopback WebSocket relay (`127.0.0.1`) + stdio **Model Context Protocol (M
 ```bash
 npm run bridge -- --print-token
 # or with an explicit configured token:
-node bridge/index.mjs --port 4317 --token <your-pairing-token>
+node bridge/index.mjs --port 4318 --token <your-pairing-token>
 ```
 
 Diagnostics print to `stderr`; `stdout` carries pure newline-delimited MCP JSON-RPC 2.0 traffic. Configured pairing tokens (`--token` or `MINDMAP_BRIDGE_TOKEN`) are always redacted from startup logs; generated ephemeral tokens are only printed in interactive terminals or when `--print-token` is passed.
@@ -16,7 +16,7 @@ Diagnostics print to `stderr`; `stdout` carries pure newline-delimited MCP JSON-
 
 | Flag | Env var | Default | Purpose |
 |---|---|---|---|
-| `--port <n>` | `MINDMAP_BRIDGE_PORT` | `4317` | Loopback port on `127.0.0.1` |
+| `--port <n>` | `MINDMAP_BRIDGE_PORT` | `4318` | Loopback port on `127.0.0.1` |
 | `--token <secret>` | `MINDMAP_BRIDGE_TOKEN` | random 24-byte base64url | Per-session pairing token (redacted from logs) |
 | `--print-token` | — | `false` | Print an auto-generated ephemeral pairing token to `stderr` even when non-TTY |
 | `--origin <url>` | `MINDMAP_BRIDGE_ORIGIN` | built-in allow-list | Additional allowed browser origin(s) |
@@ -32,7 +32,7 @@ mcp_servers:
     args:
       - "/path/to/mindmap/bridge/index.mjs"
       - "--port"
-      - "4317"
+      - "4318"
     env:
       MINDMAP_BRIDGE_TOKEN: "choose-a-local-pairing-token"
 ```
@@ -58,16 +58,18 @@ Load the new MCP configuration in Hermes before probing or pairing:
 1. If `/reload-mcp` is available and reconnects the MCP server cleanly, run it and open a fresh session.
 2. In Hermes Desktop — especially after changing `--port`, `MINDMAP_BRIDGE_TOKEN`, or when a previous listener still responds — fully quit Hermes Desktop (closing any tray or background Hermes process so the old stdio bridge exits and releases its port), relaunch Desktop, and start a fresh session. A saved configuration or a successful CLI tool-discovery test does not prove the running Desktop session is using the new connection.
 
-Check the configured port before attempting to pair (replace `4317` below if you changed it):
+Check the configured port before attempting to pair (replace `4318` below if you changed it):
 
 ```powershell
-$port = 4317
+$port = 4318
 Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 3
 ```
 
 - `ok: True` and `connected: False` means the bridge is reachable and waiting for a tab. In the open project, choose **Project → Connect AI agent…**, enter that same port and pairing code, and start in **Read-only**.
 - Connection refused means no bridge is listening on that port. Recheck the configured port, executable and entry-point path, and confirm that Hermes restarted its MCP subprocess (if an older process still owns the port, the new bridge logs `Port <n> on 127.0.0.1 is already in use` to `stderr` and exits). If the old port still responds, don't switch the browser to it just to get past the error: that listener may belong to an older MCP session with a different pairing code.
 - After pairing, use `mindmap_status` in the same Hermes session to confirm the intended project and access mode. An HTTP health response alone does not establish that this is the bridge your session is using.
+
+Existing configurations that explicitly use `4317` or another port continue to work. The browser remembers the last port that successfully paired with a code across projects; you can still change the port in the dialog.
 
 ## Security model
 

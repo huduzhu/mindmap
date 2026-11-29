@@ -1115,6 +1115,8 @@ export const zhCN: Record<MessageKey, string> = {
   'coedit.revokeBrowser': '撤销浏览器信任',
   'coedit.removeBrowserTrustLocally': '仅从此浏览器中移除',
   'coedit.trustFailed': '已连接，但无法保存浏览器信任。请检查浏览器存储和桥接器版本。',
+  'coedit.trustStatus.enrollmentUnconfirmed':
+    '桥接器未确认浏览器信任。请尝试连接一次；若失败，请撤销已保存的信任，或重启桥接器并移除后重新设置。',
   'coedit.trustStatus.revoked': '已在桥接器上撤销浏览器信任。',
   'coedit.trustStatus.unconfirmed': '无法确认撤销。请在桥接器运行时重试，或重启桥接器使信任失效。',
   'coedit.trustStatus.localOnly':
