@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createMcpHandler, serveStdio } from './mcp.mjs'
+import { DEFAULT_BRIDGE_PORT } from './defaults.mjs'
 import { createBridgeRelay } from './relay.mjs'
 
 export function parseArgs(argv, env) {
@@ -28,13 +29,13 @@ export function parseArgs(argv, env) {
       printToken = true
     } else if (arg === '--help' || arg === '-h') {
       process.stderr.write(
-        'Usage: node bridge/index.mjs [--port 4317] [--token <secret>] [--print-token] [--origin <url>]\n',
+        `Usage: node bridge/index.mjs [--port ${DEFAULT_BRIDGE_PORT}] [--token <secret>] [--print-token] [--origin <url>]\n`,
       )
       process.exit(0)
     }
   }
 
-  let port = 4317
+  let port = DEFAULT_BRIDGE_PORT
   if (portText !== undefined && portText !== '') {
     const parsed = Number(portText)
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {

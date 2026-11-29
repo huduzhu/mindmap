@@ -1,4 +1,5 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { DEFAULT_BRIDGE_PORT } from './defaults.mjs'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { acceptWebSocket } from './ws.mjs'
 
@@ -48,12 +49,31 @@ function isValidMode(mode) {
   return mode === 'read-only' || mode === 'approve-writes'
 }
 
+function isTrustOrigin(origin) {
+  const url = URL.parse(origin)
+  return (
+    url?.origin === origin &&
+    ['http:', 'https:'].includes(url.protocol) &&
+    ['localhost', '127.0.0.1'].includes(url.hostname)
+  )
+}
+
+function isHex256(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+
+function trustProof(challenge, domain, ...fields) {
+  return createHmac('sha256', challenge.credential.secret)
+    .update(JSON.stringify([domain, ...challenge.context, ...fields]))
+    .digest('hex')
+}
+
 /**
  * Loopback HTTP + WebSocket relay bound strictly to `127.0.0.1`.
  * Holds at most one paired Mind Map Studio tab session at a time.
  */
 export function createBridgeRelay(options = {}) {
-  const requestedPort = options.port ?? 4317
+  const requestedPort = options.port ?? DEFAULT_BRIDGE_PORT
   const token =
     typeof options.token === 'string' && options.token.length > 0
       ? options.token
@@ -63,6 +83,11 @@ export function createBridgeRelay(options = {}) {
   const allowedOrigins = new Set([...DEFAULT_ALLOWED_ORIGINS, ...(options.extraOrigins ?? [])])
 
   let session = null
+  let resumeCredential = null
+  // Independent from the legacy project-specific credential. Neither survives a process restart.
+  const browserCredentials = new Map()
+  // A trusted project start must not reuse a revision from an earlier project session.
+  let lastProjectRev = 0
   let rpcSeq = 0
   const pendingRpcs = new Map()
   const activeSockets = new Set()
@@ -79,6 +104,16 @@ export function createBridgeRelay(options = {}) {
     if (session && (!ws || session.ws === ws)) {
       session = null
       failAllPending('DISCONNECTED', 'Browser session disconnected')
+    }
+  }
+
+  function trackProjectRevision() {
+    if (Number.isSafeInteger(session.rev)) lastProjectRev = Math.max(lastProjectRev, session.rev)
+    if (
+      resumeCredential?.projectId === session.projectId &&
+      resumeCredential.origin === session.origin
+    ) {
+      resumeCredential.rev = session.rev
     }
   }
 
@@ -159,6 +194,10 @@ export function createBridgeRelay(options = {}) {
 
     activeSockets.add(ws)
     let paired = false
+    let unconfirmedBrowserCredential = null
+    let confirmedBrowserCredential = null
+    let resumeChallenge = null
+    let browserChallenge = null
     const helloTimer = setTimeout(() => {
       if (!paired) ws.close(4008, 'Hello timeout')
     }, helloTimeoutMs)
@@ -178,46 +217,234 @@ export function createBridgeRelay(options = {}) {
       }
 
       if (!paired) {
-        clearTimeout(helloTimer)
-        if (msg.type !== 'hello') {
-          ws.close(4002, 'Expected hello')
+        if (msg.type === 'browser_trust_challenge' && !browserChallenge && !resumeChallenge) {
+          if (!isHex256(msg.nonce)) {
+            ws.close(4002, 'Invalid browser trust challenge')
+            return
+          }
+          const credential = browserCredentials.get(origin)
+          if (!credential) {
+            ws.close(4001, 'Pair again to trust this browser')
+            return
+          }
+          const serverNonce = randomBytes(32).toString('hex')
+          const nextRev = Math.min(lastProjectRev + 1, Number.MAX_SAFE_INTEGER)
+          browserChallenge = {
+            credential,
+            nextRev,
+            context: [origin, server.address().port, msg.nonce, serverNonce],
+          }
+          ws.sendText(
+            JSON.stringify({
+              type: 'browser_trust_proof',
+              serverNonce,
+              nextRev,
+              proof: trustProof(browserChallenge, 'mindmap-browser-trust-relay-v1', nextRev),
+            }),
+          )
           return
         }
-        if (!tokensMatch(msg.token, token)) {
-          ws.close(4001, 'Invalid pairing token')
+        if (msg.type === 'resume_challenge' && !resumeChallenge && !browserChallenge) {
+          if (!resumeCredential || resumeCredential.origin !== origin) {
+            ws.close(4001, 'Pair again to resume')
+            return
+          }
+          if (typeof msg.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(msg.nonce)) {
+            ws.close(4002, 'Invalid resume challenge')
+            return
+          }
+          const serverNonce = randomBytes(32).toString('hex')
+          const lastRev = resumeCredential.rev
+          const cold = msg.version === 2
+          resumeChallenge = { nonces: [msg.nonce, serverNonce], credential: resumeCredential, cold }
+          const proof = createHmac('sha256', resumeCredential.secret)
+            .update(
+              JSON.stringify(
+                cold
+                  ? ['mindmap-bridge-v2', ...resumeChallenge.nonces, lastRev]
+                  : ['mindmap-bridge-v1', ...resumeChallenge.nonces],
+              ),
+            )
+            .digest('hex')
+          ws.sendText(
+            JSON.stringify({
+              type: 'resume_proof',
+              serverNonce,
+              proof,
+              ...(cold ? { lastRev } : {}),
+            }),
+          )
+          return
+        }
+        clearTimeout(helloTimer)
+        const validBrowserChallenge =
+          browserChallenge && browserCredentials.get(origin) === browserChallenge.credential
+        if (msg.type === 'browser_trust_revoke') {
+          if (!isHex256(msg.proof)) {
+            ws.close(4002, 'Invalid browser trust revoke')
+            return
+          }
+          if (
+            !validBrowserChallenge ||
+            !tokensMatch(msg.proof, trustProof(browserChallenge, 'mindmap-browser-trust-revoke-v1'))
+          ) {
+            ws.close(4001, 'Invalid browser credential')
+            return
+          }
+          browserCredentials.delete(origin)
+          if (session?.browserCredential === browserChallenge.credential) {
+            const pairedSocket = session.ws
+            clearSession(pairedSocket)
+            pairedSocket.close(4001, 'Browser trust revoked')
+          }
+          ws.sendText(
+            JSON.stringify({
+              type: 'browser_trust_revoked',
+              proof: trustProof(browserChallenge, 'mindmap-browser-trust-revoked-v1'),
+            }),
+          )
+          ws.close(1000, 'Browser trust revoked')
+          return
+        }
+        const trusted = msg.type === 'browser_trust_hello'
+        if (msg.type !== 'hello' && msg.type !== 'resume_hello' && !trusted) {
+          ws.close(4002, 'Expected hello')
           return
         }
         if (
           typeof msg.projectId !== 'string' ||
           !msg.projectId.trim() ||
           !isValidMode(msg.mode) ||
-          (msg.projectName !== undefined && typeof msg.projectName !== 'string')
+          (msg.projectName !== undefined && typeof msg.projectName !== 'string') ||
+          ((msg.type === 'resume_hello' || trusted) &&
+            (msg.projectId.length > 128 ||
+              typeof msg.projectName !== 'string' ||
+              msg.projectName.length > 512 ||
+              !Number.isSafeInteger(msg.rev) ||
+              msg.rev < 1 ||
+              typeof msg.proof !== 'string' ||
+              !/^[0-9a-f]{64}$/.test(msg.proof))) ||
+          (trusted && msg.mode !== 'read-only')
         ) {
           ws.close(4002, 'Invalid hello payload')
           return
         }
+        const proven = trusted
+          ? validBrowserChallenge &&
+            msg.rev === browserChallenge.nextRev &&
+            tokensMatch(
+              msg.proof,
+              trustProof(
+                browserChallenge,
+                'mindmap-browser-trust-project-v1',
+                msg.projectId,
+                msg.projectName,
+                msg.mode,
+                msg.rev,
+              ),
+            )
+          : msg.type === 'resume_hello' &&
+              resumeChallenge &&
+              resumeChallenge.credential === resumeCredential &&
+              msg.projectId === resumeCredential.projectId &&
+              origin === resumeCredential.origin &&
+              (resumeChallenge.cold
+                ? msg.rev > resumeCredential.rev
+                : msg.rev >= resumeCredential.rev)
+            ? tokensMatch(
+                msg.proof,
+                createHmac('sha256', resumeCredential.secret)
+                  .update(
+                    JSON.stringify([
+                      'mindmap-browser-v1',
+                      ...resumeChallenge.nonces,
+                      msg.projectId,
+                      msg.projectName,
+                      msg.mode,
+                      msg.rev,
+                    ]),
+                  )
+                  .digest('hex'),
+              )
+            : msg.type === 'hello' && tokensMatch(msg.token, token)
+        if (!proven) {
+          ws.close(4001, 'Invalid pairing token')
+          return
+        }
+
         if (session !== null) {
           ws.close(4009, 'already_paired')
+          return
+        }
+
+        if (trusted && msg.rev <= lastProjectRev) {
+          ws.close(4002, 'Project revision changed; retry connecting')
           return
         }
 
         paired = true
         session = {
           ws,
+          origin,
           projectId: msg.projectId,
           projectName: msg.projectName ?? msg.projectId,
           mode: msg.mode,
           rev: typeof msg.rev === 'number' && Number.isFinite(msg.rev) ? msg.rev : 1,
+          browserCredential: trusted ? browserChallenge.credential : null,
         }
-        ws.sendText(JSON.stringify({ type: 'welcome', protocolVersion: 1 }))
+        if (msg.type === 'hello') {
+          resumeCredential =
+            msg.supportsResume === true
+              ? {
+                  projectId: msg.projectId,
+                  origin,
+                  rev: session.rev,
+                  secret: randomBytes(32).toString('hex'),
+                }
+              : null
+        }
+        trackProjectRevision()
+        let browserTrustSecret
+        if (msg.type === 'hello' && msg.trustBrowser === true && isTrustOrigin(origin)) {
+          browserTrustSecret = randomBytes(32).toString('hex')
+          unconfirmedBrowserCredential = { secret: browserTrustSecret }
+        }
+        ws.sendText(
+          JSON.stringify({
+            type: 'welcome',
+            protocolVersion: 1,
+            ...(browserTrustSecret ? { browserTrustSecret } : {}),
+            ...(msg.type === 'hello' && resumeCredential
+              ? { resumeSecret: resumeCredential.secret, rememberedPairingVersion: 2 }
+              : {}),
+          }),
+        )
         return
       }
 
       if (!session || session.ws !== ws) return
 
+      if (msg.type === 'browser_trust_saved' && unconfirmedBrowserCredential) {
+        if (ws.sendText(JSON.stringify({ type: 'browser_trust_confirmed' }))) {
+          confirmedBrowserCredential = unconfirmedBrowserCredential
+          browserCredentials.set(origin, confirmedBrowserCredential)
+        }
+        unconfirmedBrowserCredential = null
+        return
+      }
+      if (msg.type === 'browser_trust_discard' && confirmedBrowserCredential) {
+        if (browserCredentials.get(origin) === confirmedBrowserCredential)
+          browserCredentials.delete(origin)
+        confirmedBrowserCredential = null
+        return
+      }
+
       if (msg.type === 'state') {
         if (isValidMode(msg.mode)) session.mode = msg.mode
-        if (typeof msg.rev === 'number' && Number.isFinite(msg.rev)) session.rev = msg.rev
+        if (Number.isSafeInteger(msg.rev) && msg.rev >= session.rev) {
+          session.rev = msg.rev
+          trackProjectRevision()
+        }
         if (typeof msg.projectName === 'string' && msg.projectName.trim()) {
           session.projectName = msg.projectName
         }
@@ -225,6 +452,7 @@ export function createBridgeRelay(options = {}) {
       }
 
       if (msg.type === 'disconnect') {
+        if (!session.browserCredential) resumeCredential = null
         clearSession(ws)
         ws.close(1000, 'Disconnected')
         return
@@ -269,6 +497,8 @@ export function createBridgeRelay(options = {}) {
       new Promise((resolve) => {
         failAllPending('DISCONNECTED', 'Bridge stopped')
         session = null
+        browserCredentials.clear()
+        lastProjectRev = 0
         for (const ws of activeSockets) {
           ws.close(1001, 'Bridge stopping', true)
         }

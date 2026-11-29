@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { spawn } from 'node:child_process'
+import { createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
@@ -119,6 +120,237 @@ async function pairBrowser(
 }
 
 describe('co-edit local bridge relay and MCP server', () => {
+  it('does not activate browser trust if the enrollment is not saved', async () => {
+    const { relay, info } = await startTestRelay()
+    const url = `ws://${info.host}:${info.port}/ws`
+    const enrolled = await connectSocket(url)
+    const welcome = nextMessage(enrolled)
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        projectId: 'fixture',
+        mode: 'read-only',
+        trustBrowser: true,
+      }),
+    )
+    expect((await welcome).browserTrustSecret).toMatch(/^[0-9a-f]{64}$/)
+    const other = await connectSocket(url)
+    const closed = waitForClose(other)
+    other.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await closed).code).toBe(4001)
+    expect(relay.getStatus()).toMatchObject({ connected: true, projectId: 'fixture' })
+  })
+
+  it('issues separate opt-in browser trust and accepts a different project read-only', async () => {
+    const { relay, info } = await startTestRelay()
+    const url = `ws://${info.host}:${info.port}/ws`
+    const origin = 'http://localhost:5173'
+    const enrolled = await connectSocket(url, origin)
+    const welcome = nextMessage(enrolled)
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        projectId: 'first',
+        mode: 'approve-writes',
+        trustBrowser: true,
+        supportsResume: true,
+      }),
+    )
+    const { browserTrustSecret, resumeSecret } = await welcome
+    expect(browserTrustSecret).toMatch(/^[0-9a-f]{64}$/)
+    expect(browserTrustSecret).not.toBe(resumeSecret)
+    const confirmation = nextMessage(enrolled)
+    enrolled.send(JSON.stringify({ type: 'browser_trust_saved' }))
+    expect(await confirmation).toEqual({ type: 'browser_trust_confirmed' })
+    const closed = waitForClose(enrolled)
+    enrolled.close(1000, 'Leave project')
+    await closed
+    await vi.waitFor(() => expect(relay.getStatus()).toEqual({ connected: false }))
+
+    const wrongOrigin = await connectSocket(url, 'http://127.0.0.1:5173')
+    const wrongOriginClosed = waitForClose(wrongOrigin)
+    wrongOrigin.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await wrongOriginClosed).code).toBe(4001)
+
+    const rejectedClaim = async (
+      fields: { projectId: string; mode: string; proofName: string },
+      code: number,
+    ) => {
+      const ws = await connectSocket(url, origin)
+      const nonce = randomBytes(32).toString('hex')
+      const challenge = nextMessage(ws)
+      ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+      const { serverNonce, nextRev } = await challenge
+      const rejected = waitForClose(ws)
+      const proof = createHmac('sha256', String(browserTrustSecret))
+        .update(
+          JSON.stringify([
+            'mindmap-browser-trust-project-v1',
+            origin,
+            info.port,
+            nonce,
+            serverNonce,
+            fields.proofName,
+            'Imported',
+            fields.mode,
+            nextRev,
+          ]),
+        )
+        .digest('hex')
+      ws.send(
+        JSON.stringify({
+          type: 'browser_trust_hello',
+          projectId: fields.projectId,
+          projectName: 'Imported',
+          mode: fields.mode,
+          rev: nextRev,
+          proof,
+        }),
+      )
+      expect((await rejected).code).toBe(code)
+      expect(relay.getStatus()).toEqual({ connected: false })
+    }
+    await rejectedClaim({ projectId: 'second', mode: 'read-only', proofName: 'first' }, 4001)
+    await rejectedClaim({ projectId: 'second', mode: 'approve-writes', proofName: 'second' }, 4002)
+
+    const ws = await connectSocket(url, origin)
+    const nonce = randomBytes(32).toString('hex')
+    const answer = nextMessage(ws)
+    ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+    const { type, serverNonce, proof, nextRev } = await answer
+    expect(type).toBe('browser_trust_proof')
+    expect(nextRev).toBe(2)
+    const sign = (domain: string, ...fields: unknown[]) =>
+      createHmac('sha256', String(browserTrustSecret))
+        .update(JSON.stringify([domain, origin, info.port, nonce, serverNonce, ...fields]))
+        .digest('hex')
+    expect(proof).toBe(sign('mindmap-browser-trust-relay-v1', 2))
+    expect(relay.getStatus()).toEqual({ connected: false })
+    const secondWelcome = nextMessage(ws)
+    ws.send(
+      JSON.stringify({
+        type: 'browser_trust_hello',
+        projectId: 'second',
+        projectName: 'Imported',
+        mode: 'read-only',
+        rev: 2,
+        proof: sign('mindmap-browser-trust-project-v1', 'second', 'Imported', 'read-only', 2),
+      }),
+    )
+    expect(await secondWelcome).toEqual({ type: 'welcome', protocolVersion: 1 })
+    expect(relay.getStatus()).toMatchObject({ projectId: 'second', mode: 'read-only', rev: 2 })
+
+    const revoke = await connectSocket(url, origin)
+    const revokeNonce = randomBytes(32).toString('hex')
+    const revokeChallenge = nextMessage(revoke)
+    revoke.send(JSON.stringify({ type: 'browser_trust_challenge', nonce: revokeNonce }))
+    const revokeAnswer = await revokeChallenge
+    const revokeSign = (domain: string) =>
+      createHmac('sha256', String(browserTrustSecret))
+        .update(JSON.stringify([domain, origin, info.port, revokeNonce, revokeAnswer.serverNonce]))
+        .digest('hex')
+    const receipt = nextMessage(revoke)
+    revoke.send(
+      JSON.stringify({
+        type: 'browser_trust_revoke',
+        proof: revokeSign('mindmap-browser-trust-revoke-v1'),
+      }),
+    )
+    expect(await receipt).toEqual({
+      type: 'browser_trust_revoked',
+      proof: revokeSign('mindmap-browser-trust-revoked-v1'),
+    })
+    expect(relay.getStatus()).toEqual({ connected: false })
+    const after = await connectSocket(url, origin)
+    const denied = waitForClose(after)
+    after.send(
+      JSON.stringify({ type: 'browser_trust_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await denied).code).toBe(4001)
+
+    const remembered = await connectSocket(url, origin)
+    const rememberedProof = nextMessage(remembered)
+    remembered.send(
+      JSON.stringify({
+        type: 'resume_challenge',
+        version: 2,
+        nonce: randomBytes(32).toString('hex'),
+      }),
+    )
+    expect(await rememberedProof).toMatchObject({ type: 'resume_proof', lastRev: 1 })
+  })
+
+  it('keeps the remembered revision floor when the same project later uses browser trust', async () => {
+    const { relay, info } = await startTestRelay()
+    const origin = 'http://localhost:5173'
+    const url = `ws://${info.host}:${info.port}/ws`
+    const enrolled = await connectSocket(url, origin)
+    const welcome = nextMessage(enrolled)
+    const project = { projectId: 'first', projectName: 'First', mode: 'read-only' }
+    enrolled.send(
+      JSON.stringify({
+        type: 'hello',
+        token: info.token,
+        ...project,
+        rev: 1,
+        trustBrowser: true,
+        supportsResume: true,
+      }),
+    )
+    const { browserTrustSecret } = await welcome
+    const confirmation = nextMessage(enrolled)
+    enrolled.send(JSON.stringify({ type: 'browser_trust_saved' }))
+    expect(await confirmation).toEqual({ type: 'browser_trust_confirmed' })
+    const closed = waitForClose(enrolled)
+    enrolled.close()
+    await closed
+    await vi.waitFor(() => expect(relay.getStatus()).toEqual({ connected: false }))
+    const ws = await connectSocket(url, origin)
+    const nonce = randomBytes(32).toString('hex')
+    const challenge = nextMessage(ws)
+    ws.send(JSON.stringify({ type: 'browser_trust_challenge', nonce }))
+    const { serverNonce, nextRev } = await challenge
+    const connected = nextMessage(ws)
+    const proof = createHmac('sha256', String(browserTrustSecret))
+      .update(
+        JSON.stringify([
+          'mindmap-browser-trust-project-v1',
+          origin,
+          info.port,
+          nonce,
+          serverNonce,
+          project.projectId,
+          project.projectName,
+          project.mode,
+          nextRev,
+        ]),
+      )
+      .digest('hex')
+    ws.send(JSON.stringify({ type: 'browser_trust_hello', ...project, rev: nextRev, proof }))
+    await connected
+    ws.send(JSON.stringify({ type: 'state', rev: 5 }))
+    await vi.waitFor(() => expect(relay.getStatus()).toMatchObject({ rev: 5 }))
+    const disconnected = waitForClose(ws)
+    ws.send(JSON.stringify({ type: 'disconnect' }))
+    await disconnected
+    const remembered = await connectSocket(url, origin)
+    const rememberedProof = nextMessage(remembered)
+    remembered.send(
+      JSON.stringify({
+        type: 'resume_challenge',
+        version: 2,
+        nonce: randomBytes(32).toString('hex'),
+      }),
+    )
+    expect(await rememberedProof).toMatchObject({ type: 'resume_proof', lastRev: 5 })
+  })
+
   it('serves /health with CORS and Private Network headers for allowed origins and blocks disallowed origins', async () => {
     const { info } = await startTestRelay('secret-never-leaked')
     const baseUrl = `http://${info.host}:${info.port}`
@@ -651,5 +883,197 @@ describe('co-edit local bridge relay and MCP server', () => {
         child.kill()
       }
     }
+  })
+
+  it('supports HMAC v1 hot resume and rejects wrong origin or revoked credentials after disconnect', async () => {
+    const { info } = await startTestRelay('hot-resume-token')
+    const wsUrl = `ws://${info.host}:${info.port}/ws`
+
+    const ws1 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const welcome1Promise = nextMessage(ws1)
+    ws1.send(
+      JSON.stringify({
+        type: 'hello',
+        supportsResume: true,
+        token: 'hot-resume-token',
+        projectId: 'proj-1',
+        projectName: 'Launch Plan',
+        mode: 'approve-writes',
+        rev: 1,
+      }),
+    )
+    const welcome1 = await welcome1Promise
+    expect(welcome1.type).toBe('welcome')
+    expect(welcome1.rememberedPairingVersion).toBe(2)
+    expect(typeof welcome1.resumeSecret).toBe('string')
+    const secret = String(welcome1.resumeSecret)
+    expect(secret).toMatch(/^[0-9a-f]{64}$/)
+
+    const ws1Closed = waitForClose(ws1)
+    ws1.close(1000, 'Drop without disconnect')
+    await ws1Closed
+
+    const wrongOriginWs = await connectSocket(wsUrl, 'http://127.0.0.1:5173')
+    const wrongClosed = waitForClose(wrongOriginWs)
+    wrongOriginWs.send(
+      JSON.stringify({ type: 'resume_challenge', nonce: randomBytes(32).toString('hex') }),
+    )
+    expect((await wrongClosed).code).toBe(4001)
+
+    const ws2 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const clientNonce = randomBytes(32).toString('hex')
+    const proofPromise = nextMessage(ws2)
+    ws2.send(JSON.stringify({ type: 'resume_challenge', nonce: clientNonce }))
+    const proofMsg = await proofPromise
+    expect(proofMsg.type).toBe('resume_proof')
+    const expectedServerProof = createHmac('sha256', secret)
+      .update(JSON.stringify(['mindmap-bridge-v1', clientNonce, proofMsg.serverNonce]))
+      .digest('hex')
+    expect(proofMsg.proof).toBe(expectedServerProof)
+
+    const clientProof = createHmac('sha256', secret)
+      .update(
+        JSON.stringify([
+          'mindmap-browser-v1',
+          clientNonce,
+          proofMsg.serverNonce,
+          'proj-1',
+          'Launch Plan',
+          'approve-writes',
+          1,
+        ]),
+      )
+      .digest('hex')
+    const welcome2Promise = nextMessage(ws2)
+    ws2.send(
+      JSON.stringify({
+        type: 'resume_hello',
+        projectId: 'proj-1',
+        projectName: 'Launch Plan',
+        mode: 'approve-writes',
+        rev: 1,
+        proof: clientProof,
+      }),
+    )
+    expect(await welcome2Promise).toEqual({ type: 'welcome', protocolVersion: 1 })
+
+    const ws2Closed = waitForClose(ws2)
+    ws2.send(JSON.stringify({ type: 'disconnect' }))
+    expect((await ws2Closed).code).toBe(1000)
+
+    const ws3 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const revokedClosed = waitForClose(ws3)
+    ws3.send(JSON.stringify({ type: 'resume_challenge', nonce: randomBytes(32).toString('hex') }))
+    expect((await revokedClosed).code).toBe(4001)
+  })
+
+  it('enforces strictly greater rev on HMAC v2 cold resume and tracks monotonic state rev', async () => {
+    const { relay, info } = await startTestRelay('cold-resume-token')
+    const wsUrl = `ws://${info.host}:${info.port}/ws`
+
+    const ws1 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const welcome1Promise = nextMessage(ws1)
+    ws1.send(
+      JSON.stringify({
+        type: 'hello',
+        supportsResume: true,
+        token: 'cold-resume-token',
+        projectId: 'proj-1',
+        projectName: 'Launch Plan',
+        mode: 'approve-writes',
+        rev: 1,
+      }),
+    )
+    const welcome1 = await welcome1Promise
+    const secret = String(welcome1.resumeSecret)
+    expect(secret).toMatch(/^[0-9a-f]{64}$/)
+
+    ws1.send(
+      JSON.stringify({ type: 'state', mode: 'read-only', rev: 4, projectName: 'Launch Plan' }),
+    )
+    await vi.waitFor(() => {
+      expect(relay.getStatus()).toMatchObject({ connected: true, rev: 4, mode: 'read-only' })
+    })
+
+    const ws1Closed = waitForClose(ws1)
+    ws1.close(1000, 'Browser reload')
+    await ws1Closed
+
+    const ws2 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const nonce1 = randomBytes(32).toString('hex')
+    const proof1Promise = nextMessage(ws2)
+    ws2.send(JSON.stringify({ type: 'resume_challenge', nonce: nonce1, version: 2 }))
+    const proof1 = await proof1Promise
+    expect(proof1.lastRev).toBe(4)
+    expect(proof1.proof).toBe(
+      createHmac('sha256', secret)
+        .update(JSON.stringify(['mindmap-bridge-v2', nonce1, proof1.serverNonce, 4]))
+        .digest('hex'),
+    )
+
+    const staleClosed = waitForClose(ws2)
+    const staleClientProof = createHmac('sha256', secret)
+      .update(
+        JSON.stringify([
+          'mindmap-browser-v1',
+          nonce1,
+          proof1.serverNonce,
+          'proj-1',
+          'Launch Plan',
+          'read-only',
+          4,
+        ]),
+      )
+      .digest('hex')
+    ws2.send(
+      JSON.stringify({
+        type: 'resume_hello',
+        projectId: 'proj-1',
+        projectName: 'Launch Plan',
+        mode: 'read-only',
+        rev: 4,
+        proof: staleClientProof,
+      }),
+    )
+    expect((await staleClosed).code).toBe(4001)
+
+    const ws3 = await connectSocket(wsUrl, 'http://localhost:5173')
+    const nonce2 = randomBytes(32).toString('hex')
+    const proof2Promise = nextMessage(ws3)
+    ws3.send(JSON.stringify({ type: 'resume_challenge', nonce: nonce2, version: 2 }))
+    const proof2 = await proof2Promise
+    expect(proof2.lastRev).toBe(4)
+
+    const validClientProof = createHmac('sha256', secret)
+      .update(
+        JSON.stringify([
+          'mindmap-browser-v1',
+          nonce2,
+          proof2.serverNonce,
+          'proj-1',
+          'Launch Plan',
+          'read-only',
+          5,
+        ]),
+      )
+      .digest('hex')
+    const welcome3Promise = nextMessage(ws3)
+    ws3.send(
+      JSON.stringify({
+        type: 'resume_hello',
+        projectId: 'proj-1',
+        projectName: 'Launch Plan',
+        mode: 'read-only',
+        rev: 5,
+        proof: validClientProof,
+      }),
+    )
+    expect(await welcome3Promise).toEqual({ type: 'welcome', protocolVersion: 1 })
+    expect(relay.getStatus()).toMatchObject({
+      connected: true,
+      projectId: 'proj-1',
+      mode: 'read-only',
+      rev: 5,
+    })
   })
 })
