@@ -10,7 +10,7 @@ import {
   useReactFlow,
   ViewportPortal,
   type Node,
-  type NodeChange,
+  type NodeChangeset,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import {
@@ -906,12 +906,11 @@ function MindMapCanvasInner() {
   }, [])
 
   const onNodesChange = useCallback(
-    (changes: NodeChange<Node<MapNodeData>>[]) => {
-      for (const change of changes) {
+    (changes: NodeChangeset<Node<MapNodeData>>) => {
+      const draggingId = draggingIdRef.current
+      if (!draggingId) return
+      for (const change of changes.getForNode(draggingId)) {
         if (change.type !== 'position') continue
-        // React Flow moves every selected node; only the one being dropped
-        // follows the pointer (#162).
-        if (change.id !== draggingIdRef.current) continue
         // A drag that ends without onNodeDragStop (a second finger, the node
         // deleted mid-drag) still clears its feedback (#160).
         if (!change.dragging) {
@@ -1093,8 +1092,8 @@ function MindMapCanvasInner() {
               'minimap.ariaLabel': t('rf.minimap'),
               'handle.ariaLabel': t('rf.handle'),
             }}
-            // Controls and minimap follow the palette (#86); they default to light.
-            colorMode={isDarkColor(preset.palette.background) ? 'dark' : 'light'}
+            // Controls and minimap follow the palette (#86); v13 defaults to the OS scheme.
+            forceColorMode={isDarkColor(preset.palette.background) ? 'dark' : 'light'}
             minZoom={0.15}
             maxZoom={2.5}
             nodesDraggable

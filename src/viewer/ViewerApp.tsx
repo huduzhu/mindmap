@@ -10,6 +10,7 @@ import {
 import '@xyflow/react/dist/style.css'
 import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import { applyCollapsed } from './applyCollapsed'
+import { isDarkColor } from '../hooks/useTheme'
 import { IMAGE_GAP, layoutMap, MAX_MAP_TAGS, type MapNodeData } from '../map/layout'
 import { thumbSize } from '../map/image'
 import { resolveNodeStyle } from '../map/nodeStyle'
@@ -314,6 +315,7 @@ export function ViewerApp({ data }: { data: ViewerData }) {
               edgeTypes={edgeTypes}
               fitView
               fitViewOptions={{ padding: 0.2 }}
+              forceColorMode={isDarkColor(preset.palette.background) ? 'dark' : 'light'}
               minZoom={0.1}
               maxZoom={2.5}
               nodesDraggable={false}

@@ -41,6 +41,7 @@ import {
   type PresentText,
 } from './steps'
 import { prefersReducedMotion } from '../a11y/motion'
+import { isDarkColor } from '../hooks/useTheme'
 
 /**
  * Presentation mode (#152): the map one step at a time, full screen and read
@@ -373,6 +374,7 @@ function Stage({ root, preset, links, startId, text, announce, onExit }: Present
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           onInit={() => setReady(true)}
+          forceColorMode={isDarkColor(preset.palette.background) ? 'dark' : 'light'}
           minZoom={0.1}
           maxZoom={1.75}
           nodesDraggable={false}
