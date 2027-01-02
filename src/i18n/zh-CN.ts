@@ -1105,6 +1105,28 @@ export const zhCN: Record<MessageKey, string> = {
   'coedit.badgePending.one': '{agent} · {count} 项待审',
   'coedit.badgePending.other': '{agent} · {count} 项待审',
   'coedit.badgeLabel': 'AI 协同编辑：{status}',
+  'coedit.reconnecting': '正在重新连接 AI 助手…',
+  'coedit.rememberPairing': '在此浏览器中记住当前项目',
+  'coedit.trustBrowser': '信任此浏览器，直到桥接器重启',
+  'coedit.trustOtherBridge': '请先撤销已保存的浏览器信任，再信任其他桥接器端口。',
+  'coedit.trustInfo':
+    '已为桥接器端口 {port} 保存浏览器信任。项目不会自动连接。桥接器重启后需要重新输入配对令牌。',
+  'coedit.connectTrusted': '以只读模式连接当前项目',
+  'coedit.revokeBrowser': '撤销浏览器信任',
+  'coedit.removeBrowserTrustLocally': '仅从此浏览器中移除',
+  'coedit.trustFailed': '已连接，但无法保存浏览器信任。请检查浏览器存储和桥接器版本。',
+  'coedit.trustStatus.enrollmentUnconfirmed':
+    '桥接器未确认浏览器信任。请尝试连接一次；若失败，请撤销已保存的信任，或重启桥接器并移除后重新设置。',
+  'coedit.trustStatus.revoked': '已在桥接器上撤销浏览器信任。',
+  'coedit.trustStatus.unconfirmed': '无法确认撤销。请在桥接器运行时重试，或重启桥接器使信任失效。',
+  'coedit.trustStatus.localOnly':
+    '仅从此浏览器中移除。未确认桥接器已撤销信任；请重启桥接器使信任失效。',
+  'coedit.trustStatus.removeFailed': '无法从浏览器存储中移除浏览器信任。',
+  'coedit.error.browser_trust_invalid': '桥接器无法验证浏览器信任。请重新使用配对令牌连接。',
+  'coedit.resumeRemembered': '以只读模式重新连接',
+  'coedit.forgetPairing': '仅移除此浏览器中的配对',
+  'coedit.disconnectAndForget': '断开并忘记',
+  'coedit.rememberFailed': '已连接，但无法保存配对。请检查浏览器存储和桥接器版本。',
   'coedit.title': '连接 AI 助手',
   'coedit.close': '关闭',
   'coedit.intro':

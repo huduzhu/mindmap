@@ -5,6 +5,30 @@ import { registerMessages } from '../index'
  * chunk alongside CoeditDialog so the startup bundle stays unchanged.
  */
 export const coeditMessages = {
+  'coedit.rememberPairing': 'Remember this project in this browser',
+  'coedit.trustBrowser': 'Trust this browser until the bridge restarts',
+  'coedit.trustOtherBridge':
+    'Revoke the saved browser trust before trusting a different bridge port.',
+  'coedit.trustInfo':
+    'Browser trust for bridge port {port}. Projects never connect automatically. A bridge restart requires the pairing token again.',
+  'coedit.connectTrusted': 'Connect this project read-only',
+  'coedit.revokeBrowser': 'Revoke browser trust',
+  'coedit.removeBrowserTrustLocally': 'Remove from this browser only',
+  'coedit.trustFailed':
+    'Connected, but browser trust could not be saved. Check your browser storage and bridge version.',
+  'coedit.trustStatus.enrollmentUnconfirmed':
+    'The bridge did not confirm browser trust. Try connecting once. If that fails, revoke the saved trust, or restart the bridge and remove it before setting it up again.',
+  'coedit.trustStatus.revoked': 'Browser trust revoked on the bridge.',
+  'coedit.trustStatus.unconfirmed':
+    'Could not confirm revocation. Retry with the bridge running or restart it to invalidate trust.',
+  'coedit.trustStatus.localOnly':
+    'Removed from this browser only. Bridge revocation was not confirmed; restart the bridge to invalidate trust.',
+  'coedit.trustStatus.removeFailed': 'Could not remove browser trust from browser storage.',
+  'coedit.resumeRemembered': 'Reconnect read-only',
+  'coedit.forgetPairing': 'Remove pairing from this browser only',
+  'coedit.disconnectAndForget': 'Disconnect and forget',
+  'coedit.rememberFailed':
+    'Connected, but the pairing could not be saved. Check your browser storage and bridge version.',
   'coedit.title': 'Connect AI agent',
   'coedit.close': 'Close',
   'coedit.intro':
@@ -51,6 +75,8 @@ export const coeditMessages = {
   'coedit.error.empty_token': 'Enter the pairing token shown by the local bridge.',
   'coedit.error.no_project': 'Open a project before connecting an agent.',
   'coedit.error.invalid_token': 'Pairing token was rejected by the local bridge.',
+  'coedit.error.browser_trust_invalid':
+    'The bridge could not verify browser trust. Pair with the token again.',
   'coedit.error.already_paired': 'Another browser tab is already paired with this bridge.',
   'coedit.error.connection_failed': 'Could not connect to the bridge on 127.0.0.1.',
 } as const
